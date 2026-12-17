@@ -26,7 +26,7 @@ db_pool = None
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
-async def init_db_schema():
+async def init_db_schema(intentos: int = 10):
     """Crea el pool de conexiones y aplica las migraciones pendientes (backend/migrations,
     jztech_core.migrations): el esquema lo crea y lo actualiza la app al arrancar.
 
@@ -36,7 +36,7 @@ async def init_db_schema():
     devuelve 503 mientras tanto). Esto tambien permite correr el smoke test de
     arquitectura (test_architecture.py) sin una Postgres real."""
     global db_pool
-    for intento in range(10):
+    for intento in range(intentos):
         try:
             db_pool = await asyncpg.create_pool(
                 user=os.getenv("POSTGRES_USER", "jzadmin"), password=os.getenv("POSTGRES_PASSWORD", secrets.token_hex(24)),
@@ -44,11 +44,12 @@ async def init_db_schema():
             )
             break
         except Exception as e:
-            logger.warning("Intento %d/10 de conexion a PostgreSQL fallido: %r", intento + 1, e)
-            await asyncio.sleep(1.0)
+            logger.warning("Intento %d/%d de conexion a PostgreSQL fallido: %r", intento + 1, intentos, e)
+            if intento + 1 < intentos:
+                await asyncio.sleep(1.0)
 
     if db_pool is None:
-        logger.error("No se pudo conectar a PostgreSQL: la API respondera 503 hasta reiniciar el servicio.")
+        logger.error("No se pudo conectar a PostgreSQL: la API respondera 503 y reintentara en cada pedido.")
         return
 
     # Una migracion que falla frena el arranque (no se silencia): mejor caido que con un esquema a medias.
@@ -60,7 +61,15 @@ async def close_db_pool():
     if db_pool is not None:
         await db_pool.close()
 
+_pool_lock = asyncio.Lock()
+
 async def get_db():
+    if db_pool is None:
+        # Autorecuperacion: tras un reinicio del servidor Docker puede levantar el backend antes que Postgres
+        # (depends_on solo vale en "compose up"); cada pedido reintenta una vez en lugar de quedar en 503 fijo.
+        async with _pool_lock:
+            if db_pool is None:
+                await init_db_schema(intentos=1)
     if db_pool is None:
         raise HTTPException(status_code=503, detail="Servicio de base de datos no disponible.")
     async with db_pool.acquire() as connection: yield connection
